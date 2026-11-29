@@ -18,7 +18,7 @@ test("release version matches package metadata and public documentation", async 
   assert.ok((await read("README.md")).includes(`**当前版本：v${version}**`));
   assert.ok((await read("DELIVERY.md")).includes(`**v${version}**`));
   assert.ok((await read("CHANGELOG.md")).includes(`\n## v${version} - `));
-  const offline = await read("compose.offline.yaml");
+  const offline = (await read("compose.offline.yaml")).replace(/\r\n/g, "\n");
   assert.ok(offline.includes(`image: icloud-api:v${version}\n`));
   assert.ok(offline.includes(`image: icloud-api-postgres:v${version}\n`));
 });
