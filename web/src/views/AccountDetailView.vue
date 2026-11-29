@@ -518,6 +518,19 @@
           </div>
           <el-button
             v-if="!isCustomMailbox"
+            :icon="Download"
+            :loading="exportingAliases === 'selected'"
+            :disabled="!selectedAliasIds.length || loading || detailMutationPending()"
+            @click="exportAliasOTP('selected')"
+          >导出勾选</el-button>
+          <el-button
+            :icon="Download"
+            :loading="exportingAliases === 'filtered'"
+            :disabled="!total || loading || detailMutationPending()"
+            @click="exportAliasOTP('filtered')"
+          >{{ hasAppliedAliasFilters ? '导出筛选结果' : '导出全部' }}</el-button>
+          <el-button
+            v-if="!isCustomMailbox"
             class="account-alias-delete-button"
             type="danger"
             :disabled="!selectedAliasIds.length || loading || detailMutationPending()"
@@ -922,6 +935,7 @@ import {
   Back,
   CopyDocument,
   Delete,
+  Download,
   EditPen,
   Key,
   Plus,
@@ -989,6 +1003,11 @@ import {
   ALIAS_EXPORT_OTP,
   buildAliasExportText,
 } from "../utils/aliasExport.js";
+import {
+  buildAliasOTPExportText,
+  downloadAliasOTPText,
+  isAliasOTPExportable,
+} from "../utils/aliasOTPExport.js";
 import { buildRecentMailDirectLink, copyText } from "../utils/clipboard.js";
 import {
   confirmationCancelled,
@@ -1027,6 +1046,8 @@ const aliasEnabledFilter = ref("");
 const aliasGroupFilter = ref("");
 const selectedAliasRecords = ref(new Map());
 const selectedAliasIds = computed(() => [...selectedAliasRecords.value.keys()]);
+const exportingAliases = ref("");
+let aliasExportAbortController = null;
 const aliasSelectionContainer = ref(null);
 const aliasSelectionActive = ref(false);
 const deletionState = ref({ job: null, blocked: true, recovering: true });
@@ -1092,7 +1113,7 @@ const allAliasesSelected = computed(() => selectableAliases.value.length > 0 &&
   selectableAliases.value.every((alias) => selectedAliasIds.value.includes(alias.id)),
 );
 const someAliasesSelected = computed(() => selectableAliases.value.some((a) => selectedAliasRecords.value.has(a.id)) && !allAliasesSelected.value);
-const aliasSelectionBusy = computed(() => loading.value || batchDeleteConfirming.value || deletionState.value.blocked);
+const aliasSelectionBusy = computed(() => loading.value || Boolean(exportingAliases.value) || batchDeleteConfirming.value || deletionState.value.blocked);
 const aliasDrag = createCheckboxDragSelection({
   getContainer: () => aliasSelectionContainer.value,
   getSelected: () => selectedAliasIds.value,
@@ -1538,6 +1559,66 @@ function applyAliasGroupFilter() {
   resetAliasSearchResults();
 }
 
+function aliasExportScopeKey() {
+  return JSON.stringify([
+    detailRouteKey(), appliedAliasQuery.value, aliasEnabledFilter.value, aliasGroupFilter.value,
+  ]);
+}
+
+function cancelAliasExport() {
+  aliasExportAbortController?.abort();
+  aliasExportAbortController = null;
+  exportingAliases.value = "";
+}
+
+async function exportAliasOTP(scope) {
+  if (!["selected", "filtered"].includes(scope) || !viewActive || !auth.state.username ||
+      !account.value || loading.value || detailMutationPending()) return;
+  const selected = [...selectedAliasRecords.value.values()];
+  if (scope === "selected" && !selected.length) return;
+  const accountId = detailRouteKey();
+  const accountName = isCustomMailbox.value ? account.value.emailSuffix : account.value.email;
+  const username = auth.state.username;
+  const scopeKey = aliasExportScopeKey();
+  const controller = new AbortController();
+  aliasExportAbortController = controller;
+  exportingAliases.value = scope;
+  const isCurrent = () => viewActive && !controller.signal.aborted &&
+    aliasExportAbortController === controller && auth.state.username === username &&
+    aliasExportScopeKey() === scopeKey;
+  try {
+    const items = scope === "selected" ? selected : await getAllAliases(accountId, {
+      query: appliedAliasQuery.value,
+      groupId: aliasGroupFilter.value,
+      enabled: aliasEnabledFilter.value === "" ? undefined : aliasEnabledFilter.value === "true",
+      signal: controller.signal,
+    });
+    if (!isCurrent()) return;
+    const exportable = items.filter(isAliasOTPExportable);
+    if (!exportable.length) {
+      ElMessage.warning("当前范围内没有可导出的取码链接，未确认或仅有旧邮件链接的邮箱暂不支持此格式。");
+      return;
+    }
+    const content = buildAliasOTPExportText(exportable, location.origin);
+    downloadAliasOTPText(content, accountName);
+    const skipped = items.length - exportable.length;
+    if (skipped) {
+      ElMessage.warning(`已导出 ${exportable.length} 个邮箱，跳过 ${skipped} 个尚无取码链接的邮箱。`);
+    } else {
+      successMessage(`已导出 ${exportable.length} 个邮箱的取码链接。`);
+    }
+  } catch (error) {
+    if (isCurrent() && error?.name !== "AbortError") {
+      showRequestError(error, "取码链接导出失败，请稍后重试。");
+    }
+  } finally {
+    if (aliasExportAbortController === controller) {
+      aliasExportAbortController = null;
+      exportingAliases.value = "";
+    }
+  }
+}
+
 async function deleteSelectedAliases() {
   if (!viewActive || !auth.state.username || isCustomMailbox.value || loading.value || detailMutationPending()) return;
   const ids = [...selectedAliasIds.value];
@@ -1575,11 +1656,17 @@ function replaceAlias(updated) {
   aliases.value = aliases.value.map((item) =>
     item.id === updated.id ? updated : item,
   );
+  if (selectedAliasRecords.value.has(updated.id)) {
+    const nextSelected = new Map(selectedAliasRecords.value);
+    nextSelected.set(updated.id, updated);
+    selectedAliasRecords.value = nextSelected;
+  }
 }
 
 function detailMutationPending() {
   return (
     mailTransportLoading.value ||
+    exportingAliases.value ||
     batchDeleteConfirming.value ||
     deletionState.value.blocked ||
     syncLoading.value ||
@@ -2417,7 +2504,7 @@ function isCopying(alias) {
 function isAliasActionBusy(alias) {
   const id = alias?.id;
   return Boolean(
-    batchDeleteConfirming.value || deletionState.value.blocked ||
+    exportingAliases.value || batchDeleteConfirming.value || deletionState.value.blocked ||
     isCopying(alias) ||
       toggleLoading[id] ||
       rotateLoading[id] ||
@@ -2649,6 +2736,12 @@ function editAccount() {
 }
 
 watch(
+  [() => route.params.id, () => auth.state.username, appliedAliasQuery, aliasEnabledFilter, aliasGroupFilter],
+  cancelAliasExport,
+  { flush: "sync" },
+);
+
+watch(
   () => route.params.id,
   (id, previousId) => {
     if (id && id !== previousId) {
@@ -2663,6 +2756,7 @@ watch(
       aliasQueryDraft.value = "";
       appliedAliasQuery.value = "";
       aliasEnabledFilter.value = "";
+      aliasGroupFilter.value = "";
       clearAliasSelection();
       appleSession.value = null;
       autoCreation.value = null;
@@ -2735,6 +2829,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   viewActive = false;
+  cancelAliasExport();
   aliasDrag.stop();
   deletionController?.stop();
   liveRefresh.stop();
